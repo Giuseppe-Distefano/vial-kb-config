@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Flash/load a .vil keymap file onto a Vial-compatible keyboard over USB HID without the Vial GUI.
 
-Uses only the Python standard library + libhidapi-hidraw.so.0 (via ctypes).
+Works on Linux, macOS, and Windows using only the Python standard library + native hidapi (via ctypes).
 Reads the current state from the keyboard, updates only entries that actually differ
 (keymap, encoders, layout_options, macros, tap_dance, combo, key_override,
 alt_repeat_key, settings), and verifies the result by reading back from the device.
@@ -12,13 +12,16 @@ from __future__ import annotations
 import argparse
 import ast
 import ctypes
+import ctypes.util
 import json
 import lzma
 import operator
 import os
+import re
 import struct
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -673,8 +676,55 @@ HidDeviceInfo._fields_ = [
 ]
 
 
+def _hidapi_candidates() -> list[str]:
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent if script_dir.name == "src" else script_dir
+    raw: list[str | None]
+    if sys.platform.startswith("linux"):
+        raw = [
+            "libhidapi-hidraw.so.0",
+            "libhidapi-hidraw.so",
+            ctypes.util.find_library("hidapi-hidraw"),
+            "libhidapi-libusb.so.0",
+            "libhidapi-libusb.so",
+            ctypes.util.find_library("hidapi-libusb"),
+        ]
+    elif sys.platform == "darwin":
+        raw = [
+            "/opt/homebrew/lib/libhidapi.dylib",
+            "/usr/local/lib/libhidapi.dylib",
+            "libhidapi.dylib",
+            "libhidapi.0.dylib",
+            ctypes.util.find_library("hidapi"),
+        ]
+    elif sys.platform == "win32":
+        raw = [
+            str(repo_root / "hidapi.dll"),
+            str(repo_root / "libhidapi-0.dll"),
+            str(script_dir / "hidapi.dll"),
+            str(script_dir / "libhidapi-0.dll"),
+            "hidapi.dll",
+            "libhidapi-0.dll",
+            ctypes.util.find_library("hidapi"),
+        ]
+    else:
+        raw = [
+            "libhidapi-hidraw.so.0",
+            "libhidapi.so.0",
+            "libhidapi.so",
+            ctypes.util.find_library("hidapi"),
+        ]
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for item in raw:
+        if item and item not in seen:
+            seen.add(item)
+            candidates.append(item)
+    return candidates
+
+
 def load_hidapi() -> ctypes.CDLL:
-    for name in ("libhidapi-hidraw.so.0", "libhidapi-hidraw.so"):
+    for name in _hidapi_candidates():
         try:
             lib = ctypes.CDLL(name)
             lib.hid_init.argtypes = []
@@ -699,7 +749,22 @@ def load_hidapi() -> ctypes.CDLL:
             return lib
         except OSError:
             continue
-    raise RuntimeError("Failed to load libhidapi-hidraw.so.0 (please install libhidapi-hidraw0).")
+
+    if sys.platform.startswith("linux"):
+        hint = (
+            "Install it with: sudo apt install libhidapi-hidraw0 (Debian/Ubuntu), "
+            "sudo pacman -S hidapi (Arch), or sudo dnf install hidapi (Fedora)."
+        )
+    elif sys.platform == "darwin":
+        hint = "Install it with Homebrew: brew install hidapi"
+    elif sys.platform == "win32":
+        hint = (
+            "Download the Windows release from https://github.com/libusb/hidapi/releases "
+            "and place x64/hidapi.dll in the repository root or src/ (or in a folder on PATH)."
+        )
+    else:
+        hint = "Install the native hidapi shared library for your OS."
+    raise RuntimeError(f"Failed to load native hidapi library. {hint} See docs/FLASHING.md.")
 
 
 def find_vial_devices(
@@ -749,8 +814,21 @@ class VialHidClient:
         if not self.handle:
             err = self.lib.hid_error(None)
             perm_hint = ""
-            if not (os.access(self.dev_path, os.R_OK | os.W_OK)):
-                perm_hint = " (insufficient hidraw permissions: check udev rules 59-vial.rules or run with sudo)"
+            if sys.platform.startswith("linux"):
+                if not os.access(self.dev_path, os.R_OK | os.W_OK):
+                    perm_hint = (
+                        " (insufficient hidraw permissions: install udev rules 59-vial.rules "
+                        "or run with sudo; see docs/FLASHING.md)"
+                    )
+            elif sys.platform == "darwin":
+                perm_hint = (
+                    " (grant Input Monitoring permission to your terminal in "
+                    "System Settings -> Privacy & Security -> Input Monitoring, and close Vial)"
+                )
+            elif sys.platform == "win32":
+                perm_hint = (
+                    " (close the Vial app / vial.rocks tabs, or try running your terminal as Administrator)"
+                )
             raise RuntimeError(f"Failed to open {self.dev_path}: {err}{perm_hint}")
         return self
 
@@ -862,30 +940,67 @@ def ensure_unlocked(client: VialHidClient, st: TermStyle | None = None) -> None:
         time.sleep(0.2)
 
 
+class VilSafetyError(ValueError):
+    """Raised when flashing a .vil file would be unsafe or incompatible with the keyboard."""
+
+
+_LAYER_CALL_RE = re.compile(r"^(?:MO|TG|TO|DF|TT|OSL|LT|LM)\(\s*(-?\d+)")
+
+
 def read_keyboard_state(client: VialHidClient) -> dict[str, Any]:
     data = client.send(struct.pack("B", CMD_VIA_GET_PROTOCOL_VERSION))
+    if len(data) < 3:
+        raise RuntimeError("Invalid VIA protocol version response from device.")
     via_protocol = struct.unpack(">H", data[1:3])[0]
+    if via_protocol < 9:
+        raise RuntimeError(f"Unsupported or unknown VIA protocol version: {via_protocol} (expected >= 9 for Vial).")
 
     data = client.send(struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID))
+    if len(data) < 12:
+        raise RuntimeError("Invalid Vial keyboard ID response from device.")
     vial_protocol, uid = struct.unpack("<IQ", data[0:12])
+    if vial_protocol < 1 or vial_protocol > 20:
+        raise RuntimeError(f"Unsupported or unknown Vial protocol version: {vial_protocol}.")
 
     sz_data = client.send(struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_SIZE))
+    if len(sz_data) < 4:
+        raise RuntimeError("Invalid Vial definition size response from device.")
     sz = struct.unpack("<I", sz_data[0:4])[0]
+    if sz == 0 or sz > 1_048_576:
+        raise RuntimeError(f"Invalid Vial definition payload size: {sz} bytes (refusing to read unknown device).")
+
     payload = bytearray()
     block = 0
     while len(payload) < sz:
         chunk = client.send(struct.pack("<BBI", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_DEFINITION, block))
         payload.extend(chunk[: min(MSG_LEN, sz - len(payload))])
         block += 1
-    definition = json.loads(lzma.decompress(bytes(payload)))
+    try:
+        definition = json.loads(lzma.decompress(bytes(payload)))
+    except Exception as exc:
+        raise RuntimeError(f"Corrupted or unreadable Vial keyboard definition payload: {exc}") from exc
 
-    rows = int(definition["matrix"]["rows"])
-    cols = int(definition["matrix"]["cols"])
+    if not isinstance(definition, dict) or "matrix" not in definition or "layouts" not in definition:
+        raise RuntimeError("Incomplete Vial keyboard definition (missing 'matrix' or 'layouts').")
+
+    rows = int(definition["matrix"].get("rows", 0))
+    cols = int(definition["matrix"].get("cols", 0))
+    if rows <= 0 or cols <= 0:
+        raise RuntimeError(f"Invalid keyboard matrix dimensions reported by device: {rows}x{cols}.")
+
     custom_keycodes = definition.get("customKeycodes")
     layout_labels = definition.get("layouts", {}).get("labels")
-    rowcols, encoder_count = parse_kle_rowcols(definition["layouts"]["keymap"])
+    kle_keymap = definition.get("layouts", {}).get("keymap")
+    if not isinstance(kle_keymap, list) or not kle_keymap:
+        raise RuntimeError("Invalid or empty KLE keymap definition reported by device.")
+    rowcols, encoder_count = parse_kle_rowcols(kle_keymap)
+    if not rowcols:
+        raise RuntimeError("Keyboard definition contains no valid matrix key coordinates.")
 
-    layers = client.send(struct.pack("B", CMD_VIA_GET_LAYER_COUNT))[1]
+    layers_resp = client.send(struct.pack("B", CMD_VIA_GET_LAYER_COUNT))
+    layers = layers_resp[1] if len(layers_resp) >= 2 else 0
+    if layers <= 0 or layers > 32:
+        raise RuntimeError(f"Invalid layer count reported by device: {layers}.")
     codec = KeycodeCodec(vial_protocol, custom_keycodes)
 
     # Current keymap buffer
@@ -1005,6 +1120,391 @@ def read_keyboard_state(client: VialHidClient) -> dict[str, Any]:
         "codec": codec,
     }
 
+
+@dataclass
+class CompatibilityCheck:
+    name: str
+    status: str  # "PASS", "WARN", "FAIL"
+    detail: str
+
+
+@dataclass
+class CompatibilityReport:
+    checks: list[CompatibilityCheck]
+
+    @property
+    def compatible(self) -> bool:
+        return all(c.status != "FAIL" for c in self.checks)
+
+    @property
+    def errors(self) -> list[str]:
+        return [f"{c.name}: {c.detail}" for c in self.checks if c.status == "FAIL"]
+
+    @property
+    def warnings(self) -> list[str]:
+        return [f"{c.name}: {c.detail}" for c in self.checks if c.status == "WARN"]
+
+
+def check_keyboard_compatibility(
+    vil: Any,
+    state: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
+    codec: KeycodeCodec | None = None,
+) -> CompatibilityReport:
+    """Tests full compatibility between a .vil configuration and a Vial keyboard before flashing.
+
+    Checks structure, VIA/Vial protocol, UID, matrix dimensions, physical switch coordinate mask,
+    layer limits & activators, keycode validity & Layer 0 usability, and hardware capabilities
+    (encoders, macros, tap-dance, combos, key overrides, alt-repeat keys, QMK settings).
+    """
+    checks: list[CompatibilityCheck] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append(CompatibilityCheck(name=name, status=status, detail=detail))
+
+    # 1. Structure check
+    if not isinstance(vil, dict):
+        add("Structure", "FAIL", "Invalid .vil file: top-level JSON value must be an object.")
+        return CompatibilityReport(checks)
+
+    layout = vil.get("layout")
+    if not isinstance(layout, list) or not layout:
+        add("Structure", "FAIL", "Invalid .vil file: 'layout' must be a non-empty list of layers.")
+        return CompatibilityReport(checks)
+
+    if not isinstance(layout[0], list) or not layout[0] or not isinstance(layout[0][0], list):
+        add("Structure", "FAIL", "Invalid .vil file: Layer 0 must be a non-empty 2D matrix.")
+        return CompatibilityReport(checks)
+
+    vil_rows = len(layout[0])
+    vil_cols = len(layout[0][0])
+    if vil_rows <= 0 or vil_cols <= 0:
+        add("Structure", "FAIL", f"Invalid .vil matrix dimensions: {vil_rows}x{vil_cols}.")
+        return CompatibilityReport(checks)
+
+    for li, layer in enumerate(layout):
+        if not isinstance(layer, list) or len(layer) != vil_rows:
+            add(
+                "Structure",
+                "FAIL",
+                f"Malformed .vil layout: Layer {li} has {len(layer) if isinstance(layer, list) else 'invalid'} rows (expected {vil_rows}).",
+            )
+            return CompatibilityReport(checks)
+        for ri, row in enumerate(layer):
+            if not isinstance(row, list) or len(row) != vil_cols:
+                add(
+                    "Structure",
+                    "FAIL",
+                    f"Malformed .vil layout: Layer {li} row {ri} has {len(row) if isinstance(row, list) else 'invalid'} columns (expected {vil_cols}).",
+                )
+                return CompatibilityReport(checks)
+    add("Structure", "PASS", f"Valid rectangular {vil_rows}x{vil_cols} layout ({len(layout)} layers)")
+
+    # 2. Protocol compatibility
+    if state is not None:
+        vil_proto = vil.get("vial_protocol")
+        hw_proto = state["vial_protocol"]
+        if vil_proto is not None:
+            try:
+                vil_proto_int = int(vil_proto)
+            except (TypeError, ValueError):
+                add("Protocol", "FAIL", f"Invalid non-integer vial_protocol in .vil: {vil_proto!r}")
+            else:
+                if vil_proto_int > hw_proto:
+                    add(
+                        "Protocol",
+                        "FAIL",
+                        f".vil requires Vial protocol v{vil_proto_int}, but keyboard runs older Vial v{hw_proto}.",
+                    )
+                else:
+                    add("Protocol", "PASS", f"VIA={state['via_protocol']}, Vial=v{hw_proto} (file v{vil_proto_int})")
+        else:
+            add("Protocol", "PASS", f"VIA={state['via_protocol']}, Vial=v{hw_proto}")
+
+    # 3. UID check (overridable only with --force)
+    if state is not None:
+        vil_uid = vil.get("uid")
+        if vil_uid is None:
+            if force:
+                add("UID", "WARN", "File has no UID; proceeding due to --force.")
+            else:
+                add("UID", "FAIL", "File is missing a keyboard UID. Refusing to flash an unidentified configuration without --force.")
+        else:
+            try:
+                vil_uid_int = int(vil_uid)
+            except (TypeError, ValueError):
+                add("UID", "FAIL", f"Invalid non-integer UID in .vil file: {vil_uid!r}")
+            else:
+                if vil_uid_int != state["uid"]:
+                    if force:
+                        add("UID", "WARN", f"Ignoring UID mismatch ({vil_uid_int} != {state['uid']}) due to --force.")
+                    else:
+                        add(
+                            "UID",
+                            "FAIL",
+                            f"File UID ({vil_uid_int}) does not match keyboard UID ({state['uid']}). Use --force to proceed anyway.",
+                        )
+                else:
+                    add("UID", "PASS", f"Matches keyboard UID ({state['uid']})")
+
+    # 4. Matrix dimension match (HARD safety check — never bypassed by --force)
+    matrix_ok = True
+    if state is not None:
+        if vil_rows != state["rows"] or vil_cols != state["cols"]:
+            matrix_ok = False
+            add(
+                "Matrix",
+                "FAIL",
+                f"Matrix dimension mismatch: .vil is {vil_rows}x{vil_cols}, but connected keyboard is "
+                f"{state['rows']}x{state['cols']}. Refusing to flash an incompatible layout.",
+            )
+        else:
+            add("Matrix", "PASS", f"{vil_rows}x{vil_cols} matches connected keyboard")
+
+    # 5. Physical switch coordinate mask compatibility (catches different boards with identical RxC, e.g., Sofle vs Split65!)
+    if state is not None and matrix_ok:
+        hw_positions = {(r, c) for (l, r, c) in state["keymap"] if l == 0}
+        vil_positions = {
+            (r, c)
+            for r, row in enumerate(layout[0])
+            for c, code in enumerate(row)
+            if code != -1
+        }
+        missing_in_vil = sorted(hw_positions - vil_positions)
+        extra_in_vil = sorted(vil_positions - hw_positions)
+        has_layout_options = bool(state.get("layout_labels"))
+
+        if not missing_in_vil and not extra_in_vil:
+            add("Physical Layout", "PASS", f"All {len(hw_positions)} physical key positions match keyboard definition")
+        elif extra_in_vil:
+            sample = extra_in_vil[:5]
+            add(
+                "Physical Layout",
+                "FAIL",
+                f"Physical layout mismatch: .vil maps {len(extra_in_vil)} key(s) absent from keyboard hardware "
+                f"(e.g. {sample}) and misses {len(missing_in_vil)} hardware key(s). This .vil is for a different keyboard model.",
+            )
+        elif not has_layout_options:
+            sample = missing_in_vil[:5]
+            add(
+                "Physical Layout",
+                "FAIL",
+                f"Physical layout mismatch: {len(missing_in_vil)} physical key(s) on the keyboard are unmapped (-1) in .vil "
+                f"(e.g. {sample}).",
+            )
+        else:
+            # Multi-layout PCB (e.g., ANSI/ISO): tolerate small unused alternate-layout slots, block large mismatches
+            if len(missing_in_vil) > max(1, len(hw_positions) // 4):
+                add(
+                    "Physical Layout",
+                    "FAIL",
+                    f"Physical layout mismatch: {len(missing_in_vil)} of {len(hw_positions)} hardware key positions are unmapped (-1) in .vil.",
+                )
+            else:
+                add(
+                    "Physical Layout",
+                    "WARN",
+                    f"{len(missing_in_vil)} alternate-layout position(s) unmapped (-1) on multi-layout PCB.",
+                )
+
+    # 6. Layer count & activator bounds
+    available_layers = state["layers"] if state is not None else len(layout)
+    layer_errors: list[str] = []
+    layer_warnings: list[str] = []
+    if state is not None and len(layout) > state["layers"]:
+        extra_active = [
+            li
+            for li in range(state["layers"], len(layout))
+            if any(code not in (-1, "KC_TRNS", "KC_NO") for row in layout[li] for code in row)
+        ]
+        if extra_active:
+            layer_errors.append(
+                f".vil has active keys in layer(s) {extra_active}, exceeding keyboard limit of {state['layers']} layers (0..{state['layers'] - 1})."
+            )
+        else:
+            layer_warnings.append(
+                f".vil contains {len(layout)} layers while keyboard has {state['layers']}; extra layers are empty and will be ignored."
+            )
+
+    active_codec = codec or (state["codec"] if state is not None else KeycodeCodec(int(vil.get("vial_protocol", 6))))
+    kc_no = active_codec.deserialize("KC_NO")
+    kc_trns = active_codec.deserialize("KC_TRNS")
+    kc_boot = active_codec.deserialize("QK_BOOT")
+
+    keycode_errors: list[str] = []
+    layer0_usable_keys = 0
+    layer0_mapped_to_device = 0
+
+    for li, layer in enumerate(layout[:available_layers]):
+        for ri, row in enumerate(layer):
+            for ci, code in enumerate(row):
+                if code == -1:
+                    continue
+                if isinstance(code, str):
+                    m = _LAYER_CALL_RE.match(code.strip())
+                    if m:
+                        target_layer = int(m.group(1))
+                        if target_layer < 0 or target_layer >= available_layers:
+                            layer_errors.append(
+                                f"Layer activator '{code}' at L{li} ({ri},{ci}) targets non-existent layer {target_layer} "
+                                f"(available layers: 0..{available_layers - 1})."
+                            )
+                try:
+                    kc = active_codec.deserialize(code)
+                except Exception as exc:
+                    keycode_errors.append(f"Invalid or unknown keycode {code!r} at L{li} ({ri},{ci}): {exc}")
+                    continue
+
+                if li == 0:
+                    if state is None or (0, ri, ci) in state["keymap"]:
+                        layer0_mapped_to_device += 1
+                        if kc not in (kc_no, kc_trns, kc_boot):
+                            layer0_usable_keys += 1
+
+    if layer_errors:
+        add("Layers", "FAIL", "; ".join(layer_errors[:3]))
+    elif layer_warnings:
+        add("Layers", "WARN", "; ".join(layer_warnings))
+    else:
+        add("Layers", "PASS", f"{min(len(layout), available_layers)} layers compatible (all activators valid)")
+
+    # 7. Keycodes & Base Layer usability (anti-brick)
+    enc_layout = vil.get("encoder_layout")
+    if isinstance(enc_layout, list):
+        for li, layer in enumerate(enc_layout[:available_layers]):
+            if not isinstance(layer, list):
+                continue
+            for ei, enc in enumerate(layer):
+                if not isinstance(enc, (list, tuple)):
+                    continue
+                for di, code in enumerate(enc[:2]):
+                    try:
+                        active_codec.deserialize(code)
+                    except Exception as exc:
+                        keycode_errors.append(f"Invalid encoder keycode {code!r} at L{li} encoder {ei} dir {di}: {exc}")
+
+    if keycode_errors:
+        add("Keycodes & Base Layer", "FAIL", "; ".join(keycode_errors[:3]))
+    elif state is not None and matrix_ok and layer0_mapped_to_device == 0:
+        add(
+            "Keycodes & Base Layer",
+            "FAIL",
+            "None of the physical keys on the connected keyboard are mapped on Layer 0 in this .vil file.",
+        )
+    elif layer0_usable_keys == 0:
+        add(
+            "Keycodes & Base Layer",
+            "FAIL",
+            "Layer 0 has no usable keys (all keys are KC_NO, KC_TRNS, QK_BOOT, or absent). "
+            "Refusing to flash an unusable base layer.",
+        )
+    else:
+        add("Keycodes & Base Layer", "PASS", f"All keycodes valid ({layer0_usable_keys} usable keys on Layer 0)")
+
+    # 8. Hardware capabilities (encoders, macros, dynamic slots, QMK settings)
+    if state is not None:
+        cap_errors: list[str] = []
+        cap_warnings: list[str] = []
+
+        # Encoders
+        if isinstance(enc_layout, list):
+            for li, layer in enumerate(enc_layout[:available_layers]):
+                if not isinstance(layer, list):
+                    continue
+                for ei, enc in enumerate(layer):
+                    if ei >= state["encoder_count"] and isinstance(enc, (list, tuple)):
+                        if any(k not in ("KC_TRNS", "KC_NO", -1) for k in enc[:2]):
+                            cap_errors.append(
+                                f"Active encoder binding at L{li} encoder {ei}, but keyboard has {state['encoder_count']} encoder(s)."
+                            )
+
+        # Macros (count + EEPROM buffer size)
+        macros = vil.get("macro")
+        if isinstance(macros, list):
+            active_macro_indices = [i for i, m in enumerate(macros) if m]
+            if active_macro_indices and (
+                state["macro_count"] == 0
+                or state["macro_memory"] == 0
+                or max(active_macro_indices) >= state["macro_count"]
+            ):
+                cap_errors.append(
+                    f"Active macro slot(s) {active_macro_indices} exceed keyboard capacity ({state['macro_count']} slots, {state['macro_memory']} bytes)."
+                )
+            elif state["macro_memory"] > 0 and not keycode_errors:
+                try:
+                    serialize_macros(macros, state["macro_count"], state["macro_memory"], state["vial_protocol"], active_codec)
+                except ValueError as exc:
+                    cap_errors.append(str(exc))
+
+        # Tap Dance / Combo / Key Override / Alt-Repeat slot limits
+        td_list = vil.get("tap_dance", [])
+        if isinstance(td_list, list):
+            active_td = [i for i, td in enumerate(td_list) if isinstance(td, list) and any(x != "KC_NO" for x in td[:4])]
+            if active_td and max(active_td) >= state["td_count"]:
+                cap_errors.append(f"Active Tap Dance slot {max(active_td)} exceeds keyboard limit ({state['td_count']} slots).")
+
+        cb_list = vil.get("combo", [])
+        if isinstance(cb_list, list):
+            active_cb = [i for i, cb in enumerate(cb_list) if isinstance(cb, list) and any(x != "KC_NO" for x in cb)]
+            if active_cb and max(active_cb) >= state["combo_count"]:
+                cap_errors.append(f"Active Combo slot {max(active_cb)} exceeds keyboard limit ({state['combo_count']} slots).")
+
+        ko_list = vil.get("key_override", [])
+        if isinstance(ko_list, list):
+            active_ko = [i for i, ko in enumerate(ko_list) if isinstance(ko, dict) and ko.get("trigger") != "KC_NO"]
+            if active_ko and max(active_ko) >= state["ko_count"]:
+                cap_errors.append(f"Active Key Override slot {max(active_ko)} exceeds keyboard limit ({state['ko_count']} slots).")
+
+        ar_list = vil.get("alt_repeat_key", [])
+        if isinstance(ar_list, list):
+            active_ar = [i for i, ar in enumerate(ar_list) if isinstance(ar, dict) and ar.get("keycode", "KC_NO") != "KC_NO"]
+            if active_ar and max(active_ar) >= state["ar_count"]:
+                cap_errors.append(f"Active Alt-Repeat Key slot {max(active_ar)} exceeds keyboard limit ({state['ar_count']} slots).")
+
+        # QMK Settings
+        vil_settings = vil.get("settings")
+        if isinstance(vil_settings, dict):
+            unsupported_qsids = [q for q in vil_settings if int(q) not in state["settings"]]
+            if unsupported_qsids:
+                cap_warnings.append(f"Keyboard firmware does not expose QMK setting(s) {unsupported_qsids} (will be skipped).")
+
+        if cap_errors:
+            add("Hardware Capabilities", "FAIL", "; ".join(cap_errors[:3]))
+        elif cap_warnings:
+            add("Hardware Capabilities", "WARN", "; ".join(cap_warnings))
+        else:
+            add("Hardware Capabilities", "PASS", "Encoders, macros, dynamic slots, and settings compatible")
+
+    return CompatibilityReport(checks)
+
+
+def print_compatibility_report(report: CompatibilityReport, st: TermStyle | None = None, file: Any = None) -> None:
+    st = st or TermStyle(enabled=False)
+    stream = file if file is not None else sys.stdout
+    print(f"🛡️  {st.cyan('Pre-flash compatibility check:')}", file=stream)
+    for chk in report.checks:
+        if chk.status == "PASS":
+            icon = f"✅ {st.green(chk.name + ':')}"
+        elif chk.status == "WARN":
+            icon = f"⚠️  {st.yellow(chk.name + ':')}"
+        else:
+            icon = f"❌ {st.red(chk.name + ':')}"
+        print(f"  {icon} {chk.detail}", file=stream)
+
+
+def validate_vil_for_keyboard(
+    vil: Any,
+    state: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
+    codec: KeycodeCodec | None = None,
+) -> list[str]:
+    """Validates a .vil configuration before flashing; raises VilSafetyError on any incompatibility."""
+    report = check_keyboard_compatibility(vil, state, force=force, codec=codec)
+    if not report.compatible:
+        raise VilSafetyError("; ".join(report.errors))
+    return report.warnings
 
 def compute_diff(state: dict[str, Any], vil: dict[str, Any]) -> dict[str, Any]:
     codec: KeycodeCodec = state["codec"]
@@ -1228,27 +1728,91 @@ def parse_hex_or_int(val: str) -> int:
     return int(val, 0)
 
 
+def discover_personal_vil_files(script_dir: Path) -> list[Path]:
+    """Find personal (non-*.example.vil) .vil files in keyboards/ and repo root."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    search_roots = [script_dir / "keyboards", script_dir]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        iterator = root.rglob("*.vil") if root.name == "keyboards" else root.glob("*.vil")
+        for path in sorted(iterator):
+            if not path.is_file() or path.name.endswith(".example.vil"):
+                continue
+            if any(part.startswith(".") for part in path.relative_to(script_dir).parts):
+                continue
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(path)
+    return candidates
+
+
+def format_rel_path(path: Path, base: Path) -> str:
+    try:
+        return path.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def main() -> int:
     script_dir = Path(__file__).resolve().parent
-    default_vil = Path("sofle.vil") if Path("sofle.vil").exists() else script_dir / "sofle.vil"
+    repo_root = script_dir.parent if script_dir.name == "src" else script_dir
 
     parser = argparse.ArgumentParser(description="Flash a .vil configuration file onto a Vial keyboard over USB HID.")
-    parser.add_argument("vil_pos", nargs="?", type=Path, help=f"Path to .vil file (default: {default_vil.name})")
+    parser.add_argument(
+        "vil_pos",
+        nargs="?",
+        type=Path,
+        help="Path to .vil file (auto-detected if a single personal .vil exists under keyboards/)",
+    )
     parser.add_argument("--vil", type=Path, help="Explicit path to .vil file")
     parser.add_argument("-l", "--list", action="store_true", help="List detected Vial devices and exit")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Show pending changes without writing to the keyboard")
+    parser.add_argument("--check-compat", action="store_true", help="Test compatibility between the .vil file and the connected keyboard and exit (0 if compatible, 2 if incompatible)")
     parser.add_argument("--verify", action="store_true", help="Check whether the keyboard matches the .vil file (exit 0 if equal, 1 if different)")
     parser.add_argument("--no-verify", action="store_true", help="Skip final read-back verification after writing")
     parser.add_argument("-f", "--force", action="store_true", help="Ignore UID mismatch between the .vil file and the keyboard")
     parser.add_argument("--vid", type=parse_hex_or_int, help="Filter by Vendor ID (e.g., 0x55d4)")
     parser.add_argument("--pid", type=parse_hex_or_int, help="Filter by Product ID (e.g., 0x0664)")
-    parser.add_argument("--path", help="Explicit hidraw device path (e.g., /dev/hidraw1)")
+    parser.add_argument("--path", help="Explicit HID device path (e.g., /dev/hidraw1 on Linux)")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     args = parser.parse_args()
 
     out = make_style(sys.stdout, no_color=args.no_color)
     err = make_style(sys.stderr, no_color=args.no_color)
-    vil_path = args.vil or args.vil_pos or default_vil
+
+    vil_path: Path | None = args.vil or args.vil_pos
+    if not args.list:
+        if vil_path is None:
+            personal_vils = discover_personal_vil_files(repo_root)
+            if len(personal_vils) == 1:
+                vil_path = personal_vils[0]
+            elif len(personal_vils) > 1:
+                print(
+                    f"⚠️  {err.yellow('WARNING:')} Multiple personal .vil files found. Pass one explicitly (e.g. `make flash VIL=...`):",
+                    file=sys.stderr,
+                )
+                for candidate in personal_vils:
+                    print(f"  📄 {format_rel_path(candidate, repo_root)}", file=sys.stderr)
+                return 2
+            else:
+                print(
+                    f"❌ {err.red('ERROR:')} No personal .vil file found under `keyboards/`.",
+                    file=sys.stderr,
+                )
+                print(
+                    f"ℹ️  {err.cyan('TIP:')} Run `make new-keyboard NAME=sofle FROM=examples/split-columnar/sofle/sofle.vil` "
+                    "to create your personal keymap, or pass a .vil path explicitly "
+                    "(e.g. `make flash VIL=examples/split-columnar/sofle/sofle.vil FORCE=1`). "
+                    "See docs/FLASHING.md.",
+                    file=sys.stderr,
+                )
+                return 2
+        elif not vil_path.exists():
+            print(f"❌ {err.red('ERROR:')} File '{vil_path}' not found.", file=sys.stderr)
+            return 2
 
     try:
         lib = load_hidapi()
@@ -1268,6 +1832,8 @@ def main() -> int:
                 print(f"⌨️  {out.cyan(d['path'])}: {out.bold(dev_name)} {out.dim(dev_meta)}")
             return 0
 
+        assert vil_path is not None
+
         if not devices:
             print(f"❌ {err.red('ERROR:')} No Vial keyboard found. Check your USB cable/dongle or run with --list.", file=sys.stderr)
             return 1
@@ -1275,10 +1841,6 @@ def main() -> int:
             print(f"⚠️  {err.yellow('WARNING:')} Multiple Vial devices detected. Specify --path, --vid, or --pid:", file=sys.stderr)
             for d in devices:
                 print(f"  ⌨️  {d['path']}: {d['manufacturer']} {d['product']} (0x{d['vendor_id']:04X}:0x{d['product_id']:04X})", file=sys.stderr)
-            return 2
-
-        if not vil_path.exists():
-            print(f"❌ {err.red('ERROR:')} File '{vil_path}' not found.", file=sys.stderr)
             return 2
 
         vil = json.loads(vil_path.read_text(encoding="utf-8"))
@@ -1295,16 +1857,17 @@ def main() -> int:
                 f"{out.cyan('Matrix:')} {out.bold(str(state['rows']) + 'x' + str(state['cols']))} × {out.bold(str(state['layers']))} layers"
             )
 
-            vil_uid = vil.get("uid")
-            if vil_uid is not None and int(vil_uid) != state["uid"] and not args.force:
+            compat = check_keyboard_compatibility(vil, state, force=args.force)
+            print_compatibility_report(compat, st=out if compat.compatible else err, file=sys.stdout if compat.compatible else sys.stderr)
+            if not compat.compatible:
                 print(
-                    f"❌ {err.red('ERROR:')} File UID ({vil_uid}) does not match keyboard UID ({state['uid']}). "
-                    "Use --force to proceed anyway.",
+                    f"❌ {err.red('INCOMPATIBLE:')} Pre-flash compatibility test failed — aborting with 0 writes to protect the keyboard.",
                     file=sys.stderr,
                 )
                 return 2
-            if vil_uid is not None and int(vil_uid) != state["uid"] and args.force:
-                print(f"⚠️  {out.yellow('WARNING:')} Ignoring UID mismatch ({vil_uid} != {state['uid']}) due to --force.")
+            if args.check_compat:
+                print(f"✅ {out.green('COMPATIBLE:')} {out.bold(str(vil_path))} is safe to flash onto {out.bold(dev_name)}.")
+                return 0
 
             diff = compute_diff(state, vil)
             print_diff_summary(diff, state["codec"], st=out)

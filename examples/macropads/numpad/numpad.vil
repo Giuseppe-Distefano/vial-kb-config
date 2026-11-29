@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "uid": 0,
+  "layout": [
+    [
+      ["KC_NUMLOCK", "KC_KP_SLASH", "KC_KP_ASTERISK", "KC_KP_MINUS"],
+      ["KC_KP_7", "KC_KP_8", "KC_KP_9", "KC_KP_PLUS"],
+      ["KC_KP_4", "KC_KP_5", "KC_KP_6", "KC_BSPACE"],
+      ["KC_KP_1", "KC_KP_2", "KC_KP_3", "KC_KP_ENTER"],
+      ["MO(1)", "KC_KP_0", "KC_KP_DOT", "KC_TAB"]
+    ],
+    [
+      ["KC_ESC", "KC_MUTE", "KC_VOLD", "KC_VOLU"],
+      ["KC_HOME", "KC_UP", "KC_PGUP", "KC_MPLY"],
+      ["KC_LEFT", "KC_TRNS", "KC_RIGHT", "KC_DELETE"],
+      ["KC_END", "KC_DOWN", "KC_PGDOWN", "KC_ENTER"],
+      ["KC_TRNS", "KC_INSERT", "KC_CALC", "KC_TRNS"]
+    ],
+    [
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"]
+    ],
+    [
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"],
+      ["KC_TRNS", "KC_TRNS", "KC_TRNS", "KC_TRNS"]
+    ]
+  ],
+  "encoder_layout": [[], [], [], []],
+  "layout_options": -1,
+  "macro": [[], [], [], [], [], [], [], []],
+  "vial_protocol": 6,
+  "via_protocol": 9,
+  "tap_dance": [],
+  "combo": [],
+  "key_override": [],
+  "alt_repeat_key": [],
+  "settings": {
+    "2": 50,
+    "7": 200,
+    "18": 0,
+    "22": 0,
+    "23": 0,
+    "24": 0,
+    "25": 200
+  }
+}

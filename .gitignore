@@ -1,2 +1,10 @@
 __pycache__/
 *.py[cod]
+
+# Personal keyboard configurations (each in its own subfolder under keyboards/)
+keyboards/*
+!keyboards/README.md
+
+# Ignore any stray personal .vil or generated guide placed at the repo root
+/*.vil
+/*_guide.md
