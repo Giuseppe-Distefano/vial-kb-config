@@ -1,4 +1,4 @@
-# ⌨️ sofle-config — Universal Vial Keyboard Configuration Hub
+# ⌨️ Universal Vial Keyboard Configuration Hub
 
 Universal configuration templates, cross-platform CLI flashing utility, and automatic Markdown documentation generator for **any Vial-compatible mechanical keyboard** — driven by a single root [`Makefile`](Makefile) with all Python automation cleanly organized under [`src/`](src/).
 
